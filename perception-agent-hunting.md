@@ -172,6 +172,84 @@ Posture Prioritization Agent | <agent-c>   | <guid>        | 120  | 87          
 Threat Intelligence Agent    | <agent-d>   | <guid>        | 5    | 5               | 3          | 7.7            | 14.9           | 2026-12-03 07:43:31 | 2026-12-16 12:34:14
 ```
 
+## Query failures and quota limits
+
+### Failed hunting runs by cause
+
+Splits each agent's `RunAdvancedHuntingQuery` runs by the error in `FailureReason`. Two different quotas return HTTP 429: `CpuQuotaExceeded` (processing resources) and `API calls quota exceeded` (45 calls per minute, keyed on `Destination+TenantID`). `MaxWaitSec` is the longest wait time the API asked for. The other columns are mostly KQL errors in the agent's own queries.
+
+A high `QuotaPct` means an investigation may have evidence gaps, so review its output before relying on it. In testing, the Attack Investigation Agent kept sending queries during the wait time, and only 3 of its 84 CPU-blocked queries later succeeded with identical text (others may have been reworded).
+
+```kql
+let lookback = 30d;
+CloudAppEvents
+| where Timestamp > ago(lookback)
+| where ActionType == "SentinelAIToolRunCompleted"
+| extend R = RawEventData
+| where tostring(R.ToolName) == "RunAdvancedHuntingQuery"
+| where tostring(R.UserId) startswith "SecurityCopilotAgentUser-"
+| extend Failure = tostring(R.FailureReason)
+| extend Cause = case(
+    isempty(Failure), "ok",
+    Failure has "CpuQuotaExceeded", "cpu quota",
+    Failure has "API calls quota exceeded", "rate limit",
+    Failure has "TooManyRequests", "other 429",
+    Failure has "Fix syntax errors", "syntax",
+    Failure has "Failed to resolve", "unresolved name",
+    Failure has "HttpClient.Timeout", "timeout",
+    "other"),
+    WaitSec = toint(extract(@"again in (\d+) seconds", 1, Failure))
+| summarize Runs = count(), Ok = countif(Cause == "ok"),
+    CpuQuota = countif(Cause == "cpu quota"), RateLimit = countif(Cause == "rate limit"), Other429 = countif(Cause == "other 429"),
+    Syntax = countif(Cause == "syntax"), Unresolved = countif(Cause == "unresolved name"),
+    Timeout = countif(Cause == "timeout"), Other = countif(Cause == "other"),
+    MaxWaitSec = max(WaitSec),
+    FirstQuotaHit = minif(Timestamp, Cause in ("cpu quota", "rate limit", "other 429")),
+    LastQuotaHit = maxif(Timestamp, Cause in ("cpu quota", "rate limit", "other 429"))
+    by Agent = AccountDisplayName
+| extend QuotaPct = round(100.0 * (CpuQuota + RateLimit + Other429) / Runs, 1)
+| order by QuotaPct desc
+```
+
+Sample result (generalized):
+
+```text
+Agent                        | Runs | Ok  | CpuQuota | RateLimit | Other429 | Syntax | Unresolved | Timeout | Other | MaxWaitSec | FirstQuotaHit       | LastQuotaHit        | QuotaPct
+-----------------------------|------|-----|----------|-----------|----------|--------|------------|---------|-------|------------|---------------------|---------------------|---------
+Attack Investigation Agent   | 189  | 87  | 84       | 6         | 0        | 0      | 9          | 2       | 1     | 546        | 2026-12-03 07:19:58 | 2026-12-04 12:08:21 | 47.6
+Posture Prioritization Agent | 120  | 106 | 0        | 9         | 0        | 0      | 1          | 0       | 4     | 42         | 2026-12-03 08:08:46 | 2026-12-03 08:10:27 | 7.5
+Detection Authoring Agent    | 447  | 394 | 0        | 5         | 0        | 30     | 9          | 2       | 7     | 4          | 2026-12-16 12:55:28 | 2026-12-16 12:55:31 | 1.1
+Threat Intelligence Agent    | 5    | 5   | 0        | 0         | 0        | 0      | 0          | 0       | 0     |            |                     |                     | 0
+```
+
+### Which apps are throttled on the hunting API
+
+Counts Graph `runHuntingQuery` calls and 429 responses per app, to find heavy callers that may compete with the agents for the per-minute limit. The status code does not tell the two quotas apart; use the previous query for that. `ResponseStatusCode` is a string in this table. In testing, other apps' calls kept succeeding while the agents were blocked by the CPU quota, although the error text says the resources are allocated to the tenant.
+
+```kql
+let lookback = 30d;
+GraphAPIAuditEvents
+| where Timestamp > ago(lookback)
+| where RequestUri has "runHuntingQuery"
+| summarize Calls = count(), Throttled = countif(ResponseStatusCode == "429"),
+    DaysThrottled = dcountif(startofday(Timestamp), ResponseStatusCode == "429"),
+    LastThrottled = maxif(Timestamp, ResponseStatusCode == "429")
+    by ApplicationId
+| extend ThrottledPct = round(100.0 * Throttled / Calls, 1)
+| order by Throttled desc
+```
+
+Sample result (excerpt, generalized):
+
+```text
+ApplicationId    | Calls  | Throttled | DaysThrottled | LastThrottled       | ThrottledPct
+-----------------|--------|-----------|---------------|---------------------|-------------
+<custom-app-a>   | 227996 | 2923      | 29            | 2026-12-21 23:55:11 | 1.3
+<custom-app-b>   | 32781  | 498       | 17            | 2026-12-21 12:34:34 | 1.5
+<custom-app-c>   | 6523   | 380       | 18            | 2026-12-21 21:34:05 | 5.8
+<perception-app> | 781    | 105       | 3             | 2026-12-16 12:55:31 | 13.4
+```
+
 ## What the agents hunt for
 
 ### Tables per agent
@@ -644,6 +722,126 @@ John Doe | start_session          | 2    | 0        | 0       | 2026-12-04 11:25
 ```
 
 ## Correlation and related records
+
+### Perception sessions with their agent chain
+
+Lists each Perception session with the user who started it and the agents it called, in order of first call. The session ID is `SessionIdentity` in the Agent 365 records (`InvokeAgent`) in `CloudAppEvents`. `AgentChain` shows what kind of session it was, and lists each agent once even if it was called again.
+
+`PlaybookId` and `PlaybookInputs` are filled only for sessions started through the MCP tool `start_session`. That record does not contain the new session ID, so it is matched on the same user and a session start during the call (2 seconds tolerance).
+
+```kql
+let lookback = 30d;
+// one scan of CloudAppEvents, reused below; the has_any filter runs before the JSON is parsed
+let events = materialize(CloudAppEvents
+| where Timestamp > ago(lookback)
+| where ActionType in ("InvokeAgent", "SentinelAIToolRunCompleted")
+| where RawEventData has_any ("PerceptionPlatform", "start_session")
+| project Timestamp, ActionType, R = RawEventData
+| extend User = tostring(R.UserId));
+let sessions = events
+| where ActionType == "InvokeAgent" and tostring(R.ChannelName) == "PerceptionPlatform"
+| summarize FirstCall = min(Timestamp), User = take_anyif(User, User != "N/A")
+    by SessionId = tostring(R.SessionIdentity), Target = replace_string(tostring(R.TargetAgentName), "Global.Microsoft.Defender.", "")
+// agents in the order they were first called
+| order by SessionId asc, FirstCall asc
+| summarize SessionStart = min(FirstCall), User = max(User), AgentChain = strcat_array(make_list(Target), " > ") by SessionId;
+// sessions started through MCP: start_session records the playbook ID and its inputs, but not the new session ID
+let starts = events
+| where ActionType == "SentinelAIToolRunCompleted"
+| where tostring(R.ToolName) == "start_session" and isempty(tostring(R.FailureReason))
+| extend Input = parse_json(tostring(R.InputParameters))
+| project User, CallEnd = Timestamp, CallStart = Timestamp - tolong(R.ExecutionDuration) * 1ms,
+    PlaybookId = tostring(Input.playbookId), PlaybookInputs = tostring(Input.inputs);
+let matched = starts
+| join kind=inner (sessions | project SessionId, SessionStart, User) on User
+| where SessionStart between ((CallStart - 2s) .. (CallEnd + 2s))
+| project SessionId, PlaybookId, PlaybookInputs;
+sessions
+| join kind=leftouter matched on SessionId
+| project SessionStart, SessionId, StartedBy = User, AgentChain, PlaybookId, PlaybookInputs
+| order by SessionStart asc
+```
+
+Sample result (excerpt, generalized):
+
+```text
+SessionStart        | SessionId   | StartedBy            | AgentChain                                                                                              | PlaybookId | PlaybookInputs
+--------------------|-------------|----------------------|---------------------------------------------------------------------------------------------------------|------------|--------------------------------------------------------------------------
+2026-12-04 11:25:11 | <session-a> | john.doe@contoso.com | MainAgent > InvestigationAgent                                                                          | <guid>     | [{"key":"incidentOrAlert","type":"defenderIncidentId","values":["<id>"]}]
+2026-12-16 09:00:40 | <session-b> | john.doe@contoso.com | MainAgent > ThreatIntelligenceAgent > ReconAgent > DetectionAuthoringAgent                              |            |
+2026-12-16 12:21:51 | <session-c> | john.doe@contoso.com | WebAppRedAgent                                                                                          |            |
+2026-12-16 12:31:52 | <session-d> | john.doe@contoso.com | MainAgent > ThreatIntelligenceAgent > ReconAgent > DetectionAuthoringAgent > PosturePrioritizationAgent |            |
+2026-12-16 12:37:00 | <session-e> | john.doe@contoso.com | MainAgent > TriageAgent                                                                                 | <guid>     | [{"key":"triage-alert","type":"defenderTriageAlertId","values":["<id>"]}]
+2026-12-17 12:43:06 | <session-f> | john.doe@contoso.com | MainAgent > WebAppRedAgent > DefenderActionAgent                                                        |            |
+```
+
+### Link agent hunts on a topic to their session
+
+Finds agent hunts by topic terms and links them to the Perception session they ran in. The tool run records hold the KQL but no session ID, and the Agent 365 records hold the session ID but no KQL. They share no common ID, so the query joins on the same agent and an overlapping hunting call (3 seconds tolerance).
+
+In testing, 722 of 761 agent hunts matched exactly one session. The other 39, all from the Posture Prioritization Agent, had no matching hunting call and show an empty `SessionId`. `Ambiguous` counts hunts that match more than one session, which can happen when the same agent hunts in parallel sessions; `SessionId` is then only one of the candidates.
+
+```kql
+// topic terms: here NemesIIS and IIS web server compromise
+let terms = dynamic(["IISNemes", "IISMemLeak", "IISAuthBypass", "w3wp.exe", "W3CIISLog", "App_Web_", "AsrWebShellOnServerAudited"]);
+let lookback = 30d;
+let slack = 3s;
+// one scan of CloudAppEvents, reused below; the has filters run before the JSON is parsed
+let events = materialize(CloudAppEvents
+| where Timestamp > ago(lookback)
+| where ActionType in ("InvokeAgent", "ExecuteToolBySDK", "SentinelAIToolRunCompleted")
+| where (ActionType == "InvokeAgent" and RawEventData has "PerceptionPlatform")
+    or (ActionType != "InvokeAgent" and RawEventData has "RunAdvancedHuntingQuery")
+| project Timestamp, ActionType, AccountDisplayName, R = RawEventData);
+// Agent 365 records: these carry the Perception session ID, but not the KQL
+let sessions = events
+| where ActionType == "InvokeAgent" and tostring(R.ChannelName) == "PerceptionPlatform"
+| extend User = tostring(R.UserId)
+| summarize FirstCall = min(Timestamp), User = take_anyif(User, User != "N/A")
+    by SessionId = tostring(R.SessionIdentity), Target = replace_string(tostring(R.TargetAgentName), "Global.Microsoft.Defender.", "")
+// agents in the order they were first called
+| order by SessionId asc, FirstCall asc
+| summarize SessionStart = min(FirstCall), StartedBy = max(User), AgentChain = strcat_array(make_list(Target), " > ") by SessionId;
+// agent identity (session records) to display name (tool run records)
+let agents = AgentsInfo
+| where Timestamp > ago(lookback)
+| where Platform == "Microsoft Perception"
+| summarize arg_max(Timestamp, Name) by AgentIdentity = tostring(EntraAgentID)
+| project AgentIdentity, Agent = Name;
+let huntCalls = events
+| where ActionType == "ExecuteToolBySDK" and tostring(R.ChannelName) == "PerceptionPlatform"
+| where tostring(R.ToolName) endswith "RunAdvancedHuntingQuery"
+| project AgentIdentity = tostring(R.AgentId), SessionId = tostring(R.SessionIdentity), CallStart = Timestamp, CallEnd = todatetime(R.CompletionTime)
+| lookup kind=inner agents on AgentIdentity
+| project Agent, SessionId, CallStart, CallEnd;
+// Sentinel tool runs: these carry the KQL, but not the session ID
+let hunts = events
+| where ActionType == "SentinelAIToolRunCompleted"
+| where tostring(R.ToolName) == "RunAdvancedHuntingQuery"
+| where tostring(R.UserId) startswith "SecurityCopilotAgentUser-"
+| extend Kql = tostring(parse_json(tostring(R.InputParameters)).kqlQuery)
+| where Kql has_any (terms)
+| project RunId = tostring(R.Id), Agent = AccountDisplayName, RunEnd = Timestamp;
+hunts
+| join kind=leftouter huntCalls on Agent
+| extend Hit = RunEnd between ((CallStart - slack) .. (CallEnd + slack))
+| summarize SessionIds = make_set_if(SessionId, Hit) by RunId, Agent, RunEnd
+// more than one candidate means the same agent hunted in parallel sessions
+| extend Candidates = array_length(SessionIds), SessionId = tostring(SessionIds[0])
+| summarize Hunts = count(), Ambiguous = countif(Candidates > 1), FirstHunt = min(RunEnd), LastHunt = max(RunEnd) by SessionId, Agent
+| join kind=leftouter sessions on SessionId
+| project SessionId, SessionStart, StartedBy, Agent, Hunts, Ambiguous, FirstHunt, LastHunt, AgentChain
+| order by FirstHunt asc
+```
+
+Sample result (excerpt, generalized):
+
+```text
+SessionId   | SessionStart        | StartedBy            | Agent                     | Hunts | Ambiguous | FirstHunt           | LastHunt            | AgentChain
+------------|---------------------|----------------------|---------------------------|-------|-----------|---------------------|---------------------|--------------------------------------------------------------------------------------------------------
+<session-b> | 2026-12-16 09:00:40 | john.doe@contoso.com | Detection Authoring Agent | 37    | 0         | 2026-12-16 09:21:11 | 2026-12-16 10:23:59 | MainAgent > ThreatIntelligenceAgent > ReconAgent > DetectionAuthoringAgent
+<session-d> | 2026-12-16 12:31:52 | john.doe@contoso.com | Detection Authoring Agent | 94    | 0         | 2026-12-16 12:54:45 | 2026-12-16 13:58:09 | MainAgent > ThreatIntelligenceAgent > ReconAgent > DetectionAuthoringAgent > PosturePrioritizationAgent
+```
 
 ### AI tool runs around one incident (correlation only)
 
